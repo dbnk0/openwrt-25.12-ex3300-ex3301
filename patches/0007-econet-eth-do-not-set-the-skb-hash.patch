@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 11:48:45 +0100
+Subject: [PATCH] econet-eth: do not set the skb hash
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The driver derived the packet hash from the PPE entry in the RX
+descriptor. The PPE is not used yet, and on EN751627 this field is always
+0, so all flows got the same hash. As a result, RPS sent them to the same
+CPU and fair queueing could not separate them.
+
+Do not set the hash, so that the network stack computes it from the
+packet headers.
+
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ package/kernel/econet-eth/Makefile            |  2 +-
+ .../patches/003-do-not-set-the-skb-hash.patch | 36 +++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+ create mode 100644 package/kernel/econet-eth/patches/003-do-not-set-the-skb-hash.patch
+
+diff --git a/package/kernel/econet-eth/Makefile b/package/kernel/econet-eth/Makefile
+index f7c11f9f2a802d44c6359d62d4fc6a0816a91345..c25f11dc92a15457d4fe8d477f28d2b80f5b493b 100644
+--- a/package/kernel/econet-eth/Makefile
++++ b/package/kernel/econet-eth/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=econet-eth
+-PKG_RELEASE:=3
++PKG_RELEASE:=5
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL:=https://github.com/cjdelisle/econet_eth.git
+diff --git a/package/kernel/econet-eth/patches/003-do-not-set-the-skb-hash.patch b/package/kernel/econet-eth/patches/003-do-not-set-the-skb-hash.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..ece25d4b789c3c7c6ddf9716f462c8d8ba211a74
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/003-do-not-set-the-skb-hash.patch
+@@ -0,0 +1,36 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Dávid Benko <davidbenko@davidbenko.dev>
++Date: Sat, 26 Dec 2026 12:00:00 +0100
++Subject: [PATCH] econet-eth: do not set the skb hash
++
++The driver derived an L4 hash from the PPE entry in the RX descriptor.
++The PPE is not used yet, and on EN751627 this field is always 0. All
++flows got the same hash, so RPS sent them to the same CPU and fair
++queueing could not separate them.
++
++Do not set the hash, so that the network stack computes it from the
++packet headers.
++
++Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
++---
++--- a/econet_qdma.c
+++++ b/econet_qdma.c
++@@ -170,7 +170,6 @@
++ 	struct sk_buff *skb;
++ 	struct page *page;
++ 	struct desc desc;
++-	u32 hash;
++ 	int len;
++ 
++ 	memcpy(&desc, &q->desc[cpu_i], sizeof(desc));
++@@ -199,10 +198,6 @@
++ 	skb_mark_for_recycle(skb);
++ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
++ 
++-	hash = get_erx_ppe_entry(&desc.msg.erx);
++-	skb_set_hash(skb, jhash_1word(hash, 0),
++-		     PKT_HASH_TYPE_L4);
++-
++ 	/* TODO: When we begin supporting the PPE, we will handle
++ 	 *       PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED here. */
++ 

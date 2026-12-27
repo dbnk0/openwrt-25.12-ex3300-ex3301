@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 18:23:43 +0100
+Subject: [PATCH] netifd: packet-steering: find threads of dual-band WiFi chips
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Drivers with several PHYs on one device, like mt76 on dual-band chips,
+name their NAPI threads after the first PHY. The script only looked for
+the PHY of the network interface. If only the second band was enabled, it
+did not find the threads and left them without a CPU assignment.
+
+Check the names of all PHYs that belong to the device.
+
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ package/network/config/netifd/Makefile                     | 2 +-
+ .../netifd/files/usr/libexec/network/packet-steering.uc    | 7 ++++---
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/package/network/config/netifd/Makefile b/package/network/config/netifd/Makefile
+index 2b7d3a4b43cbdd9fd957126aad5ca6b5a7d94c2c..d1d986ee10c9ca1f439c2b4e672645d16e24cbc6 100644
+--- a/package/network/config/netifd/Makefile
++++ b/package/network/config/netifd/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=netifd
+-PKG_RELEASE:=5
++PKG_RELEASE:=6
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=$(PROJECT_GIT)/project/netifd.git
+diff --git a/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc b/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
+index 60f19465c3146f3311d0d94bc47d48d21e5b03f6..9775a757de0698adf8b917ba95e10c4be049fd34 100755
+--- a/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
++++ b/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
+@@ -168,9 +168,10 @@ for (let dev in netdevs) {
+ 		};
+ 	}
+ 
+-	let phyidx = trim(readfile(`/sys/class/net/${dev}/phy80211/index`));
+-	if (phyidx != null) {
+-		let phy = `phy${phyidx}`;
++	// A driver with several phys on one device names its tasks after the
++	// first one, which may have no netdev
++	for (let path in glob(`/sys/class/net/${dev}/phy80211/device/ieee80211/*/index`)) {
++		let phy = `phy${trim(readfile(path))}`;
+ 		if (index(pdev.phy, phy) < 0)
+ 			push(pdev.phy, phy);
+ 	}

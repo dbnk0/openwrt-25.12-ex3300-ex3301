@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gary Dotzler <geldot@protonmail.com>
+Date: Thu, 3 Sep 2026 16:51:31 +0000
+Subject: [PATCH] netifd: avoid pinning mt76 TX worker to NAPI CPU
+
+The packet steering script treats both threaded NAPI and the mt76 TX
+worker as tasks belonging to the same wireless device. assign_dev_cpu()
+then assigns all of these tasks to the same CPU.
+
+This unnecessarily restricts the mt76 TX worker to the NAPI CPU even
+though its affinity does not otherwise need to be constrained.
+
+On MT7988A with MT7996 this caused the TX worker to share CPU3 with the
+NAPI thread. Moving it to another CPU increased measured TX throughput
+from 1.45 Gbit/s to 2.09 Gbit/s.
+
+Stop matching the mt76 TX worker in the packet steering script. This
+leaves its CPU affinity unrestricted and lets the scheduler place it
+more appropriately.
+
+Fixes: https://github.com/openwrt/openwrt/issues/24697
+Signed-off-by: Gary Dotzler <geldot@protonmail.com>
+Link: https://github.com/openwrt/openwrt/pull/25016
+Signed-off-by: Robert Marko <robimarko@gmail.com>
+(cherry picked from commit e801f59cff6bb65a4d9555ad995d9ad9fca9049f)
+---
+ package/network/config/netifd/Makefile                          | 2 +-
+ .../config/netifd/files/usr/libexec/network/packet-steering.uc  | 2 --
+ 2 files changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/package/network/config/netifd/Makefile b/package/network/config/netifd/Makefile
+index adba1914632fddd882f5596103981a4773c23da3..2b7d3a4b43cbdd9fd957126aad5ca6b5a7d94c2c 100644
+--- a/package/network/config/netifd/Makefile
++++ b/package/network/config/netifd/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=netifd
+-PKG_RELEASE:=4
++PKG_RELEASE:=5
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=$(PROJECT_GIT)/project/netifd.git
+diff --git a/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc b/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
+index b0b1ad2afc5d64e08e0752942fbd90d8b1892f5e..60f19465c3146f3311d0d94bc47d48d21e5b03f6 100755
+--- a/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
++++ b/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
+@@ -89,8 +89,6 @@ function set_netdev_cpu(dev, cpu, rx_queue) {
+ function task_device_match(name, device)
+ {
+ 	let napi_match = match(name, /napi\/([^-]*)-\d+/);
+-	if (!napi_match)
+-		napi_match = match(name, /mt76-tx (phy\d+)/);
+ 	if (napi_match &&
+ 	    (index(device.phy, napi_match[1]) >= 0 ||
+ 	     index(device.netdev, napi_match[1]) >= 0))

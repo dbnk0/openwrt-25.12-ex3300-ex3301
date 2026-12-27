@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 00:18:02 +0100
+Subject: [PATCH] econet: add EN7528 and EN751627 support to the mt7530 driver
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Both SoCs integrate an MT7530 switch, which the driver in Linux 6.12 does
+not support. Backport the EN7528 support by Ahmed Naseef from main and
+the EN751627 support by John Rowe from the pull request below. The latter
+is based on work by koenieee.
+
+Linux 6.12 cannot describe the EEE capabilities of a port to phylink, so
+do not enable EEE in the MAC of these switches.
+
+Also disable the EN7528 USB PHY driver on EN751221 and EN751627 to avoid
+a prompt for the new symbol during the kernel build.
+
+Link: https://github.com/openwrt/openwrt/pull/26817
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ target/linux/econet/en751221/config-6.12      |   1 +
+ target/linux/econet/en751627/config-6.12      |   1 +
+ ...d-EcoNet-EN7528-and-EN751627-support.patch | 157 ++++++++++++++++++
+ 3 files changed, 159 insertions(+)
+ create mode 100644 target/linux/econet/patches-6.12/916-net-dsa-mt7530-add-EcoNet-EN7528-and-EN751627-support.patch
+
+diff --git a/target/linux/econet/en751221/config-6.12 b/target/linux/econet/en751221/config-6.12
+index fe69f10c74b87a7412205caf4c4bf64cf0c47ce4..fe406ab4e0e3fe46febb3b949af39f7955a0ceff 100644
+--- a/target/linux/econet/en751221/config-6.12
++++ b/target/linux/econet/en751221/config-6.12
+@@ -207,3 +207,4 @@ CONFIG_ZLIB_INFLATE=y
+ CONFIG_ZSTD_COMMON=y
+ CONFIG_ZSTD_COMPRESS=y
+ CONFIG_ZSTD_DECOMPRESS=y
++# CONFIG_PHY_EN7528_USB is not set
+diff --git a/target/linux/econet/en751627/config-6.12 b/target/linux/econet/en751627/config-6.12
+index 5e7b280d72023b34fae7978f2d720fb82b987ec7..b2eb46a775fbfbd9352429056d3bce93f9b6fc66 100644
+--- a/target/linux/econet/en751627/config-6.12
++++ b/target/linux/econet/en751627/config-6.12
+@@ -237,3 +237,4 @@ CONFIG_ZLIB_INFLATE=y
+ CONFIG_ZSTD_COMMON=y
+ CONFIG_ZSTD_COMPRESS=y
+ CONFIG_ZSTD_DECOMPRESS=y
++# CONFIG_PHY_EN7528_USB is not set
+diff --git a/target/linux/econet/patches-6.12/916-net-dsa-mt7530-add-EcoNet-EN7528-and-EN751627-support.patch b/target/linux/econet/patches-6.12/916-net-dsa-mt7530-add-EcoNet-EN7528-and-EN751627-support.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f281410b268a53b001b758c8195e07d36f3eca3
+--- /dev/null
++++ b/target/linux/econet/patches-6.12/916-net-dsa-mt7530-add-EcoNet-EN7528-and-EN751627-support.patch
+@@ -0,0 +1,157 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Dávid Benko <davidbenko@davidbenko.dev>
++Date: Wed, 23 Dec 2026 00:18:02 +0100
++Subject: [PATCH] net: dsa: mt7530: add EcoNet EN7528 and EN751627 support
++
++Both SoCs integrate an MT7530 switch that is accessed through MMIO. Its
++PHYs are on the internal MDIO bus of the switch, at the port number plus
++8. EN7528 uses ports 1-4 and EN751627 uses ports 0-4. CPU port 6 has a
++fixed 1000 Mbit/s full duplex link to the Ethernet controller.
++
++Reuse the MT7988 setup and the MT7531 indirect PHY access. The CPU port
++for trapped frames is selected in the MFC register, as on MT7530.
++
++Linux 6.12 cannot describe the EEE capabilities of a port to phylink, so
++do not enable EEE in the MAC of these switches. Boards should also mark
++EEE as broken in the device tree nodes of the PHYs.
++
++This is a backport of the EN7528 support by Ahmed Naseef and of the
++EN751627 support by John Rowe, which is based on work by koenieee.
++
++Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
++---
++--- a/drivers/net/dsa/mt7530.c	2026-12-23 00:08:14.421443667 +0100
+++++ b/drivers/net/dsa/mt7530.c	2026-12-23 00:08:14.447096753 +0100
++@@ -2836,6 +2836,56 @@
++ 	}
++ }
++ 
+++static void en7528_mac_port_get_caps(struct dsa_switch *ds, int port,
+++				     struct phylink_config *config)
+++{
+++	switch (port) {
+++	/* Ports which are connected to switch PHYs. There is no MII pinout. */
+++	case 1 ... 4:
+++		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+++			  config->supported_interfaces);
+++
+++		config->mac_capabilities |= MAC_10 | MAC_100 | MAC_1000FD;
+++		break;
+++
+++	/* Port 6 is connected to SoC's GMAC at 1000 Mbps full duplex. There
+++	 * is no MII pinout.
+++	 */
+++	case 6:
+++		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+++			  config->supported_interfaces);
+++
+++		config->mac_capabilities |= MAC_1000FD;
+++		break;
+++	}
+++}
+++
+++static void en751627_mac_port_get_caps(struct dsa_switch *ds, int port,
+++				       struct phylink_config *config)
+++{
+++	switch (port) {
+++	/* Five user ports, 0-4, each on an integrated Gigabit PHY at MDIO
+++	 * address port + 8. There is no MII pinout.
+++	 */
+++	case 0 ... 4:
+++		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+++			  config->supported_interfaces);
+++
+++		config->mac_capabilities |= MAC_10 | MAC_100 | MAC_1000FD;
+++		break;
+++
+++	/* Port 6 is connected to SoC's GMAC at 1000 Mbps full duplex. There
+++	 * is no MII pinout.
+++	 */
+++	case 6:
+++		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+++			  config->supported_interfaces);
+++
+++		config->mac_capabilities |= MAC_1000FD;
+++		break;
+++	}
+++}
+++
++ static void
++ mt7530_mac_config(struct dsa_switch *ds, int port, unsigned int mode,
++ 		  phy_interface_t interface)
++@@ -2982,7 +3032,13 @@
++ 			mcr |= PMCR_FORCE_RX_FC_EN;
++ 	}
++ 
++-	if (mode == MLO_AN_PHY && phydev && phy_init_eee(phydev, false) >= 0) {
+++	/* The EcoNet GPHYs report EEE capability, but negotiating EEE with
+++	 * common link partners results in an unstable link with dropped
+++	 * frames. Never force EEE on for them.
+++	 */
+++	if (mode == MLO_AN_PHY && phydev &&
+++	    priv->id != ID_EN7528 && priv->id != ID_EN751627 &&
+++	    phy_init_eee(phydev, false) >= 0) {
++ 		switch (speed) {
++ 		case SPEED_1000:
++ 		case SPEED_2500:
++@@ -3156,7 +3212,8 @@
++ 	 * without this, even with the CPU port bitmap set.
++ 	 */
++ 	if (priv->id != ID_MT7530 && priv->id != ID_MT7621 &&
++-	    priv->id != ID_EN7581)
+++	    priv->id != ID_EN7581 && priv->id != ID_EN7528 &&
+++	    priv->id != ID_EN751627)
++ 		return;
++ 
++ 	mask = BIT(cpu_dp->index);
++@@ -3285,6 +3342,26 @@
++ 		.phy_write_c45 = mt7531_ind_c45_phy_write,
++ 		.mac_port_get_caps = en7581_mac_port_get_caps,
++ 	},
+++	[ID_EN7528] = {
+++		.id = ID_EN7528,
+++		.pcs_ops = &mt7530_pcs_ops,
+++		.sw_setup = mt7988_setup,
+++		.phy_read_c22 = mt7531_ind_c22_phy_read,
+++		.phy_write_c22 = mt7531_ind_c22_phy_write,
+++		.phy_read_c45 = mt7531_ind_c45_phy_read,
+++		.phy_write_c45 = mt7531_ind_c45_phy_write,
+++		.mac_port_get_caps = en7528_mac_port_get_caps,
+++	},
+++	[ID_EN751627] = {
+++		.id = ID_EN751627,
+++		.pcs_ops = &mt7530_pcs_ops,
+++		.sw_setup = mt7988_setup,
+++		.phy_read_c22 = mt7531_ind_c22_phy_read,
+++		.phy_write_c22 = mt7531_ind_c22_phy_write,
+++		.phy_read_c45 = mt7531_ind_c45_phy_read,
+++		.phy_write_c45 = mt7531_ind_c45_phy_write,
+++		.mac_port_get_caps = en751627_mac_port_get_caps,
+++	},
++ };
++ EXPORT_SYMBOL_GPL(mt753x_table);
++ 
++diff -urN
++--- a/drivers/net/dsa/mt7530.h	2026-12-23 00:08:14.418616350 +0100
+++++ b/drivers/net/dsa/mt7530.h	2026-12-23 00:08:14.446492301 +0100
++@@ -20,6 +20,8 @@
++ 	ID_MT7531 = 2,
++ 	ID_MT7988 = 3,
++ 	ID_EN7581 = 4,
+++	ID_EN7528 = 6,
+++	ID_EN751627 = 7,
++ };
++ 
++ #define	NUM_TRGMII_CTRL			5
++diff -urN
++--- a/drivers/net/dsa/mt7530-mmio.c	2026-12-23 00:08:14.418595455 +0100
+++++ b/drivers/net/dsa/mt7530-mmio.c	2026-12-23 00:08:14.446618452 +0100
++@@ -12,6 +12,8 @@
++ 
++ static const struct of_device_id mt7988_of_match[] = {
++ 	{ .compatible = "airoha,en7581-switch", .data = &mt753x_table[ID_EN7581], },
+++	{ .compatible = "econet,en7528-switch", .data = &mt753x_table[ID_EN7528], },
+++	{ .compatible = "econet,en751627-switch", .data = &mt753x_table[ID_EN751627], },
++ 	{ .compatible = "mediatek,mt7988-switch", .data = &mt753x_table[ID_MT7988], },
++ 	{ /* sentinel */ },
++ };

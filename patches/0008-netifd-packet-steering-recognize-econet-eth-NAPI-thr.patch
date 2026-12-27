@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 11:48:45 +0100
+Subject: [PATCH] netifd: packet-steering: recognize econet-eth NAPI threads
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The packet steering script finds the NAPI threads of Ethernet drivers by
+name and only knows those of mtk_eth_soc. It did not assign the threads
+of econet-eth to a CPU, and ignored their load when it placed the WiFi
+threads.
+
+Match the thread names of econet-eth as well.
+
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ package/network/config/netifd/Makefile                         | 2 +-
+ .../config/netifd/files/usr/libexec/network/packet-steering.uc | 3 +++
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/package/network/config/netifd/Makefile b/package/network/config/netifd/Makefile
+index a544aebb2bec487f4e51635e2ad4ccca08ac9494..4636e11dbed0c7de662ebf57855d42cf7ccea8e5 100644
+--- a/package/network/config/netifd/Makefile
++++ b/package/network/config/netifd/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=netifd
+-PKG_RELEASE:=2
++PKG_RELEASE:=3
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=$(PROJECT_GIT)/project/netifd.git
+diff --git a/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc b/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
+index 34df46d18ef5d894c75da599e8ac958c59b225c7..b0b1ad2afc5d64e08e0752942fbd90d8b1892f5e 100755
+--- a/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
++++ b/package/network/config/netifd/files/usr/libexec/network/packet-steering.uc
+@@ -99,6 +99,9 @@ function task_device_match(name, device)
+ 	if (device.driver == "mtk_soc_eth" && match(name, /napi\/mtk_eth-/))
+ 		return true;
+ 
++	if (device.driver == "econet_eth" && match(name, /napi\/qdma\d+_eth-/))
++		return true;
++
+ 	return false;
+ }
+ 

@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 16:36:22 +0100
+Subject: [PATCH] econet-eth: requeue packets when the TX ring is full
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+All TX queues of a port share one TX ring, but only the queue that fills
+the ring is stopped. The driver dropped packets of the other queues while
+the ring was full, and did not report these drops in the statistics.
+
+Return NETDEV_TX_BUSY instead, so that the network stack stops the queue
+and sends the packet later. Include the remaining drops in tx_dropped.
+
+This increases 5 GHz WiFi to LAN throughput on EX3300-T0 from 378 Mbit/s
+to 632 Mbit/s.
+
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ package/kernel/econet-eth/Makefile            |  2 +-
+ ...006-requeue-when-the-tx-ring-is-full.patch | 54 +++++++++++++++++++
+ 2 files changed, 55 insertions(+), 1 deletion(-)
+ create mode 100644 package/kernel/econet-eth/patches/006-requeue-when-the-tx-ring-is-full.patch
+
+diff --git a/package/kernel/econet-eth/Makefile b/package/kernel/econet-eth/Makefile
+index c25f11dc92a15457d4fe8d477f28d2b80f5b493b..7d936fce6b051ac449269594c48358d9ee99c587 100644
+--- a/package/kernel/econet-eth/Makefile
++++ b/package/kernel/econet-eth/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=econet-eth
+-PKG_RELEASE:=5
++PKG_RELEASE:=6
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL:=https://github.com/cjdelisle/econet_eth.git
+diff --git a/package/kernel/econet-eth/patches/006-requeue-when-the-tx-ring-is-full.patch b/package/kernel/econet-eth/patches/006-requeue-when-the-tx-ring-is-full.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..829d812154884181b748810aca697c1756ec76b3
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/006-requeue-when-the-tx-ring-is-full.patch
+@@ -0,0 +1,54 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Dávid Benko <davidbenko@davidbenko.dev>
++Date: Wed, 23 Dec 2026 16:36:22 +0100
++Subject: [PATCH] econet-eth: requeue packets when the TX ring is full
++
++All TX queues of a port share one TX ring, but only the queue that fills
++the ring is stopped. Packets of the other queues were dropped while the
++ring was full.
++
++Return NETDEV_TX_BUSY instead, so that the network stack stops the queue
++and sends the packet later.
++
++The drops were counted in dev->stats, which ndo_get_stats64 did not
++report. Include them in tx_dropped.
++
++Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
++---
++--- a/econet_port.c	2026-12-23 16:28:04.776547692 +0100
+++++ b/econet_port.c	2026-12-23 16:28:04.793444476 +0100
++@@ -209,6 +209,7 @@
++ 	struct en75_gdm_port *port = netdev_priv(dev);
++ 	int qid = skb_get_queue_mapping(skb);
++ 	union desc_msg msg = {0};
+++	int ret;
++ 
++ 	set_etx_channel(&msg.etx, qid / EN75_NUM_QUEUES);
++ 	set_etx_queue(&msg.etx, qid % EN75_NUM_QUEUES);
++@@ -229,9 +230,15 @@
++ 		return NETDEV_TX_OK;
++ 	}
++ 
++-	if (!en75_qdma_xmit_hooked(port->qdma, skb, &msg, 0))
+++	ret = en75_qdma_xmit_hooked(port->qdma, skb, &msg, 0);
+++	if (!ret)
++ 		return NETDEV_TX_OK;
++ 
+++	/* All soft queues share one ring, so it can be full although this
+++	 * queue was not stopped. It is stopped now, let the stack retry. */
+++	if (ret == -EBUSY)
+++		return NETDEV_TX_BUSY;
+++
++ error:
++ 	dev_kfree_skb_any(skb);
++ 	dev->stats.tx_dropped++;
++@@ -317,7 +324,8 @@
++ 		storage->tx_bytes = port->stats.tx_ok_bytes;
++ 		storage->rx_errors = port->stats.rx_errors;
++ 		storage->rx_dropped = port->stats.rx_drops;
++-		storage->tx_dropped = port->stats.tx_drops;
+++		storage->tx_dropped = port->stats.tx_drops +
+++				      dev->stats.tx_dropped;
++ 		storage->rx_over_errors = port->stats.rx_over_errors;
++ 		if (port->stats.g2_stats) {
++ 			storage->multicast = port->stats.rx_multicast;

@@ -1,0 +1,1429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 00:36:56 +0100
+Subject: [PATCH] econet: en751627: add Ethernet and sysupgrade support
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The EN751627 devices had no Ethernet, and their root filesystem was
+read-only, so the configuration was lost on reboot.
+
+Update econet-eth to the first revision with EN751627 support, make it
+build on Linux 6.12 and describe the Ethernet controller and the switch
+in the device tree. Include two econet-eth fixes for sleeping in atomic
+context and for interrupt storms after hardware errors.
+
+Split the first slot of EX3300-T0 and EX3301-T0 into a 4 MiB kernel
+partition and a 36 MiB UBI partition. This provides a writable overlay
+and allows sysupgrade. The second slot stays read-only.
+
+EX3301-T0 images with the previous layout cannot be upgraded with
+sysupgrade. Install tclinux.trx through the bootloader instead.
+
+Also add the LEDs, buttons and MAC addresses of both devices, and read
+the WiFi calibration data through nvmem. This needs byte swapping in
+mt76, because the data is stored as big-endian. Prevent the NAND bad
+block driver from handing out reserve blocks that are already in use.
+
+MAC addresses:
+- LAN: bootloader partition, offset 0xff48 (label)
+- 2.4 GHz: LAN + 1
+- 5 GHz: LAN + 2
+- WAN: LAN + 3
+
+Most of this was written by Navid Ghahremani and is taken from the first
+pull request below. The device tree nodes of the Ethernet controller and
+the switch are also based on the second one, by John Rowe, who also
+wrote the EN751627 support in econet-eth, based on work by koenieee.
+
+Link: https://github.com/openwrt/openwrt/pull/25475
+Link: https://github.com/openwrt/openwrt/pull/26817
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ package/kernel/econet-eth/Makefile            |   8 +-
+ ...01-fix-reg-lock-held-across-qdma-use.patch |  30 +++
+ .../002-fix-unmasked-error-irq-storm.patch    |  30 +++
+ .../patches/100-compat-linux-6.12.patch       |  34 +++
+ package/kernel/mt76/Makefile                  |   2 +-
+ ...fi-mt76-add-big-endian-nvmem-support.patch |  31 +++
+ .../econet/base-files/etc/board.d/01_leds     |  17 ++
+ .../econet/base-files/etc/board.d/02_network  |  12 +-
+ .../econet/base-files/lib/upgrade/platform.sh |  45 ++++
+ target/linux/econet/dts/en751627.dtsi         | 216 ++++++++++++++++
+ .../econet/dts/en751627_zyxel_ex33xx-t0.dtsi  | 236 ++++++++++++++++--
+ target/linux/econet/en751627/config-6.12      |  20 +-
+ .../econet/files/drivers/mtd/nand/en75_bmt.c  |  38 ++-
+ target/linux/econet/image/Makefile            |  36 ++-
+ target/linux/econet/image/en751627.mk         |  13 +-
+ target/linux/econet/image/tclinux-trx.sh      | 194 +++++++++++---
+ 16 files changed, 895 insertions(+), 67 deletions(-)
+ create mode 100644 package/kernel/econet-eth/patches/001-fix-reg-lock-held-across-qdma-use.patch
+ create mode 100644 package/kernel/econet-eth/patches/002-fix-unmasked-error-irq-storm.patch
+ create mode 100644 package/kernel/econet-eth/patches/100-compat-linux-6.12.patch
+ create mode 100644 package/kernel/mt76/patches/0400-wifi-mt76-add-big-endian-nvmem-support.patch
+ create mode 100755 target/linux/econet/base-files/etc/board.d/01_leds
+ create mode 100644 target/linux/econet/base-files/lib/upgrade/platform.sh
+
+diff --git a/package/kernel/econet-eth/Makefile b/package/kernel/econet-eth/Makefile
+index 356d006d293c3494186df3e8b394cdfe57a9b626..ef00a0df6e13c6d3af5cd75532b90dbddcb38f09 100644
+--- a/package/kernel/econet-eth/Makefile
++++ b/package/kernel/econet-eth/Makefile
+@@ -5,16 +5,16 @@ PKG_RELEASE:=1
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL:=https://github.com/cjdelisle/econet_eth.git
+-PKG_MIRROR_HASH:=b0136345b176f714e28397b8feba372234e9c87fb33879db2e413fb22c1c09c4
+-PKG_SOURCE_DATE:=2026-01-27
+-PKG_SOURCE_VERSION:=1db74f832563865680ae0b1c25c0a213bbcdf92c
++PKG_MIRROR_HASH:=3be5cf12dd243b9429b94ef1367eab8d4b0c1ef7ee8809ee0b8bfc6b2c2aef72
++PKG_SOURCE_DATE:=2026-12-03
++PKG_SOURCE_VERSION:=b0c6ac305ba0f9c4c2307c877022717213340d1a
+ 
+ include $(INCLUDE_DIR)/kernel.mk
+ include $(INCLUDE_DIR)/package.mk
+ 
+ define KernelPackage/econet-eth
+   SUBMENU:=Network Devices
+-  TITLE:=EcoNet EN751221 Ethernet Driver
++  TITLE:=EcoNet EN751221/EN751627/EN7528 Ethernet Driver
+   DEPENDS:=@TARGET_econet
+   FILES:=$(PKG_BUILD_DIR)/econet-eth.ko
+   AUTOLOAD:=$(call AutoLoad,90,econet-eth)
+diff --git a/package/kernel/econet-eth/patches/001-fix-reg-lock-held-across-qdma-use.patch b/package/kernel/econet-eth/patches/001-fix-reg-lock-held-across-qdma-use.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e89a8ef9eb6c04a7e7211240cfd54d6cb49505d
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/001-fix-reg-lock-held-across-qdma-use.patch
+@@ -0,0 +1,30 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Navid Ghahremani <ghahramani.navid@gmail.com>
++Date: Sun, 27 Sep 2026 22:20:00 +0100
++Subject: [PATCH] econet-eth: don't hold port->reg_lock across en75_qdma_use
++
++Release port->reg_lock spinlock before acquiring en75_qdma_use mutex
++to prevent sleeping while holding a spinlock.
++
++Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
++---
++--- a/econet_port.c
+++++ b/econet_port.c
++@@ -153,11 +153,12 @@ static int en75_dev_open(struct net_devi
++ 	// 	airoha_fe_clear(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
++ 	// 			GDM_STAG_EN_MASK);
++
++-	guard(spinlock)(&port->reg_lock);
++-	rlt = en75_rreg(&port->regs->rx_len_threshold);
++-	set_gdm_len_th_runt_len(&rlt, 60);
++-	set_gdm_len_th_oversize_len(&rlt, ETH_HLEN + dev->mtu + ETH_FCS_LEN);
++-	en75_wreg(rlt, &port->regs->rx_len_threshold);
+++	scoped_guard(spinlock, &port->reg_lock) {
+++		rlt = en75_rreg(&port->regs->rx_len_threshold);
+++		set_gdm_len_th_runt_len(&rlt, 60);
+++		set_gdm_len_th_oversize_len(&rlt, ETH_HLEN + dev->mtu + ETH_FCS_LEN);
+++		en75_wreg(rlt, &port->regs->rx_len_threshold);
+++	}
++
++ 	return en75_qdma_use(port->qdma);
++ }
+diff --git a/package/kernel/econet-eth/patches/002-fix-unmasked-error-irq-storm.patch b/package/kernel/econet-eth/patches/002-fix-unmasked-error-irq-storm.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..534e650b3581a5fe152f7459b5347e520dd0368c
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/002-fix-unmasked-error-irq-storm.patch
+@@ -0,0 +1,30 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Navid Ghahremani <ghahramani.navid@gmail.com>
++Date: Sun, 27 Sep 2026 22:20:00 +0100
++Subject: [PATCH] econet-eth: mask non-DONE IRQ purposes after they fire
++
++Mask non-DONE IRQs after servicing to prevent interrupt storms caused by
++hardware errors.
++
++Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
++---
++--- a/econet_qdma.c
+++++ b/econet_qdma.c
++@@ -408,11 +408,12 @@ static irqreturn_t en75_irq_handler(int
++ 				disable_int |= BIT(bit);
++ 				continue;
++ 			}
++-			dev_dbg_ratelimited(qdma->dev,
++-					    "%s IRQ from %s[%d]\n",
++-					    en75_irq_purpose_type_str(p.type),
++-					    en75_irq_purpose_source_str(p.source),
++-					    p.chain);
+++			dev_warn_ratelimited(qdma->dev,
+++					     "%s IRQ from %s[%d], masking\n",
+++					     en75_irq_purpose_type_str(p.type),
+++					     en75_irq_purpose_source_str(p.source),
+++					     p.chain);
+++			disable_int |= BIT(bit);
++ 		}
++
++ 		irq->irqmask[i] &= ~disable_int;
+diff --git a/package/kernel/econet-eth/patches/100-compat-linux-6.12.patch b/package/kernel/econet-eth/patches/100-compat-linux-6.12.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..028c18813c53f7cc7df2914a812bcab5b20a0c60
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/100-compat-linux-6.12.patch
+@@ -0,0 +1,34 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Dávid Benko <davidbenko@davidbenko.dev>
++Date: Wed, 23 Dec 2026 00:36:56 +0100
++Subject: [PATCH] econet-eth: support Linux 6.12
++
++The driver uses hrtimer_setup(), which was added in Linux 6.15. Use
++hrtimer_init() and set the callback separately on older kernels.
++
++Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
++---
++--- a/econet_qdma.c	2026-12-23 00:27:37.876154368 +0100
+++++ b/econet_qdma.c	2026-12-23 00:27:37.887911058 +0100
++@@ -1,6 +1,7 @@
++ // SPDX-License-Identifier: GPL-2.0-only
++ #include <linux/spinlock.h>
++ #include <linux/hrtimer.h>
+++#include <linux/version.h>
++ #include <linux/netdevice.h>
++ #include <net/page_pool/helpers.h>
++ #include <linux/skbuff.h>
++@@ -860,8 +861,13 @@
++ {
++ 	dma_addr_t dma_addr;
++ 
+++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 15, 0)
+++	hrtimer_init(&done_q->kick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+++	done_q->kick.function = en75_tx_done_kick;
+++#else
++ 	hrtimer_setup(&done_q->kick, en75_tx_done_kick,
++ 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+++#endif
++ 	netif_napi_add_tx(qdma->napi_dev, &done_q->napi,
++ 			  en75_poll_tx_complete);
++ 	done_q->q = dmam_alloc_coherent(qdma->dev, size * sizeof(u32),
+diff --git a/package/kernel/mt76/Makefile b/package/kernel/mt76/Makefile
+index ccdb934149f02880decb52b34b883d751bc9a6b8..7d8992530b27b4bf2ed267d793ddd25bebb0b179 100644
+--- a/package/kernel/mt76/Makefile
++++ b/package/kernel/mt76/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=mt76
+-PKG_RELEASE:=4
++PKG_RELEASE:=5
+ 
+ PKG_LICENSE:=BSD-3-Clause-Clear
+ PKG_LICENSE_FILES:=
+diff --git a/package/kernel/mt76/patches/0400-wifi-mt76-add-big-endian-nvmem-support.patch b/package/kernel/mt76/patches/0400-wifi-mt76-add-big-endian-nvmem-support.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbdcaae97dbd2bda3c81c8b6f85affa8220fb4a9
+--- /dev/null
++++ b/package/kernel/mt76/patches/0400-wifi-mt76-add-big-endian-nvmem-support.patch
+@@ -0,0 +1,31 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Navid Ghahremani <ghahramani.navid@gmail.com>
++Date: Sat, 10 Oct 2026 03:25:00 +0100
++Subject: [PATCH] mt76: eeprom: add big-endian support for nvmem cells
++
++Support big-endian byte-swapping for EEPROM data read via NVMEM cells
++when the 'big-endian' property is present in the device tree node,
++matching the existing behavior of mediatek,mtd-eeprom.
++
++Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
++---
++ eeprom.c | 9 +++++++++
++ 1 file changed, 9 insertions(+)
++
++--- a/eeprom.c
++@@ -144,6 +144,15 @@ int mt76_get_of_data_from_nvmem(struct m
++
++ 	memcpy(eep, data, len);
++
+++	if (of_property_read_bool(dev->dev->of_node, "big-endian")) {
+++		u8 *buf = (u8 *)eep;
+++		int i;
+++
+++		/* convert eeprom data in Little Endian */
+++		for (i = 0; i < round_down(len, 2); i += 2)
+++			put_unaligned_le16(get_unaligned_be16(&buf[i]), &buf[i]);
+++	}
+++
++ exit:
++ 	kfree(data);
++
+diff --git a/target/linux/econet/base-files/etc/board.d/01_leds b/target/linux/econet/base-files/etc/board.d/01_leds
+new file mode 100755
+index 0000000000000000000000000000000000000000..b7a731b04b17b5019782e5d9c56736cc3f28dac0
+--- /dev/null
++++ b/target/linux/econet/base-files/etc/board.d/01_leds
+@@ -0,0 +1,17 @@
++. /lib/functions/uci-defaults.sh
++
++board_config_update
++board=$(board_name)
++
++case "$board" in
++zyxel,ex3300-t0|\
++zyxel,ex3301-t0)
++	ucidef_set_led_netdev "internet" "Internet" "green:internet" "wan" "link tx rx"
++	ucidef_set_led_netdev "lan" "LAN" "green:lan" "br-lan" "link tx rx"
++	ucidef_set_led_netdev "wan-eth" "WAN Ethernet" "green:wan" "wan" "link tx rx"
++	;;
++esac
++
++board_config_flush
++
++exit 0
+diff --git a/target/linux/econet/base-files/etc/board.d/02_network b/target/linux/econet/base-files/etc/board.d/02_network
+index e27926df68f829feb68fd5a9072d2abd15985502..dad3e8bff3c6086fa761118e997d4dd48bc5a5a3 100644
+--- a/target/linux/econet/base-files/etc/board.d/02_network
++++ b/target/linux/econet/base-files/etc/board.d/02_network
+@@ -6,8 +6,12 @@ econet_setup_interfaces()
+ 	local board="$1"
+ 
+ 	case "$board" in
++	zyxel,ex3300-t0|\
++	zyxel,ex3301-t0)
++		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
++		;;
+ 	*)
+-		# econet lacks DSA support now
++		# The remaining boards have no DSA switch driver yet.
+ 		ucidef_set_interface_lan "eth0"
+ 		;;
+ 	esac
+@@ -27,6 +31,12 @@ econet_setup_macs()
+ 		wan_mac=$(get_mac_ascii "$conffile" internetmac)
+ 		label_mac=$wan_mac
+ 		;;
++	zyxel,ex3300-t0|\
++	zyxel,ex3301-t0)
++		lan_mac=$(mtd_get_mac_binary "bootloader" 0xff48)
++		[ -n "$lan_mac" ] && wan_mac="$(macaddr_add $lan_mac 3)"
++		label_mac=$lan_mac
++		;;
+ 	esac
+ 
+ 	[ -n "$lan_mac" ] && ucidef_set_interface_macaddr "lan" "$lan_mac"
+diff --git a/target/linux/econet/base-files/lib/upgrade/platform.sh b/target/linux/econet/base-files/lib/upgrade/platform.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..5bea662bd45e7b1c733e953fe936b190ab0e3ae7
+--- /dev/null
++++ b/target/linux/econet/base-files/lib/upgrade/platform.sh
+@@ -0,0 +1,45 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++REQUIRE_IMAGE_METADATA=1
++
++platform_check_image() {
++	local board=$(board_name)
++
++	case "$board" in
++	zyxel,ex3300-t0|\
++	zyxel,ex3301-t0)
++		[ "$#" -eq 1 ] || return 1
++		[ "$(get_magic_long "$1")" = "73797375" ] || {
++			echo "Invalid image: expected a UBI sysupgrade archive"
++			return 1
++		}
++		nand_do_platform_check "$board" "$1" || return 1
++
++		local board_dir="sysupgrade-${board//,/_}"
++		local kernel_magic root_magic
++		kernel_magic=$(tar xOf "$1" "$board_dir/kernel" 2>/dev/null | \
++			dd bs=4 count=1 2>/dev/null)
++		root_magic=$(tar xOf "$1" "$board_dir/root" 2>/dev/null | \
++			dd bs=4 count=1 2>/dev/null)
++		[ "$kernel_magic" = "2RDH" ] && [ "$root_magic" = "hsqs" ] || {
++			echo "Invalid image: expected TRX kernel and SquashFS rootfs"
++			return 1
++		}
++		return 0
++		;;
++	esac
++
++	return 1
++}
++
++platform_do_upgrade() {
++	local board=$(board_name)
++
++	case "$board" in
++	zyxel,ex3300-t0|\
++	zyxel,ex3301-t0)
++		CI_KERNPART="tclinux_kernel"
++		nand_do_upgrade "$1"
++		;;
++	esac
++}
+diff --git a/target/linux/econet/dts/en751627.dtsi b/target/linux/econet/dts/en751627.dtsi
+index 9da037052a7c264f3de9b3f37bb4da3fcdaa448e..255461f072faa8b609ae8d96b8fc8ae2db22a694 100644
+--- a/target/linux/econet/dts/en751627.dtsi
++++ b/target/linux/econet/dts/en751627.dtsi
+@@ -143,6 +143,222 @@
+ 		clock-frequency = <7372800>;
+ 	};
+ 
++	ethernet: ethernet@1fb50000 {
++		compatible = "econet,en751627-eth";
++		reg = <0x1fb50000 0x8000>;
++
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SHARED 21 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SHARED 22 IRQ_TYPE_LEVEL_HIGH>;
++
++		resets = <&scu EN7523_FE_RST>,
++			 <&scu EN7523_FE_PDMA_RST>,
++			 <&scu EN7523_FE_QDMA_RST>,
++			 <&scu EN7523_XPON_MAC_RST>,
++			 <&scu EN7523_XPON_PHY_RST>;
++		reset-names = "fe", "qdma0", "qdma1",
++			      "xpon-mac", "xpon-phy";
++
++		status = "disabled";
++
++		gmac0: mac@0 {
++			compatible = "econet,eth-mac";
++			reg = <0>;
++			phy-mode = "internal";
++			status = "disabled";
++
++			fixed-link {
++				speed = <1000>;
++				full-duplex;
++				pause;
++			};
++		};
++
++		gmac1: mac@1 {
++			compatible = "econet,eth-mac";
++			reg = <1>;
++			phy-mode = "internal";
++			status = "disabled";
++		};
++	};
++
++	switch: ethernet-switch@1fb58000 {
++		compatible = "econet,en751627-switch";
++		reg = <0x1fb58000 0x8000>;
++		resets = <&scu EN7523_GSW_RST>;
++
++		status = "disabled";
++
++		ethernet-ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			gsw_port0: ethernet-port@0 {
++				reg = <0>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy0>;
++				status = "disabled";
++			};
++
++			gsw_port1: ethernet-port@1 {
++				reg = <1>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy1>;
++				status = "disabled";
++			};
++
++			gsw_port2: ethernet-port@2 {
++				reg = <2>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy2>;
++				status = "disabled";
++			};
++
++			gsw_port3: ethernet-port@3 {
++				reg = <3>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy3>;
++				status = "disabled";
++			};
++
++			gsw_port4: ethernet-port@4 {
++				reg = <4>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy4>;
++				status = "disabled";
++			};
++
++			ethernet-port@6 {
++				reg = <6>;
++				ethernet = <&gmac0>;
++				phy-mode = "internal";
++
++				fixed-link {
++					speed = <1000>;
++					full-duplex;
++					pause;
++				};
++			};
++		};
++
++		mdio {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			gsw_phy0: ethernet-phy@8 {
++				compatible = "ethernet-phy-ieee802.3-c22";
++				reg = <8>;
++				eee-broken-100tx;
++				eee-broken-1000t;
++
++				leds {
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					gsw_phy0_led0: led@0 {
++						reg = <0>;
++						status = "disabled";
++					};
++
++					gsw_phy0_led1: led@1 {
++						reg = <1>;
++						status = "disabled";
++					};
++				};
++			};
++
++			gsw_phy1: ethernet-phy@9 {
++				compatible = "ethernet-phy-ieee802.3-c22";
++				reg = <9>;
++				eee-broken-100tx;
++				eee-broken-1000t;
++
++				leds {
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					gsw_phy1_led0: led@0 {
++						reg = <0>;
++						status = "disabled";
++					};
++
++					gsw_phy1_led1: led@1 {
++						reg = <1>;
++						status = "disabled";
++					};
++				};
++			};
++
++			gsw_phy2: ethernet-phy@a {
++				compatible = "ethernet-phy-ieee802.3-c22";
++				reg = <10>;
++				eee-broken-100tx;
++				eee-broken-1000t;
++
++				leds {
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					gsw_phy2_led0: led@0 {
++						reg = <0>;
++						status = "disabled";
++					};
++
++					gsw_phy2_led1: led@1 {
++						reg = <1>;
++						status = "disabled";
++					};
++				};
++			};
++
++			gsw_phy3: ethernet-phy@b {
++				compatible = "ethernet-phy-ieee802.3-c22";
++				reg = <11>;
++				eee-broken-100tx;
++				eee-broken-1000t;
++
++				leds {
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					gsw_phy3_led0: led@0 {
++						reg = <0>;
++						status = "disabled";
++					};
++
++					gsw_phy3_led1: led@1 {
++						reg = <1>;
++						status = "disabled";
++					};
++				};
++			};
++
++			gsw_phy4: ethernet-phy@c {
++				compatible = "ethernet-phy-ieee802.3-c22";
++				reg = <12>;
++				eee-broken-100tx;
++				eee-broken-1000t;
++
++				leds {
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					gsw_phy4_led0: led@0 {
++						reg = <0>;
++						status = "disabled";
++					};
++
++					gsw_phy4_led1: led@1 {
++						reg = <1>;
++						status = "disabled";
++					};
++				};
++			};
++		};
++	};
+ 	pciecfg: pciecfg@1fb80000 {
+ 		compatible = "mediatek,generic-pciecfg", "syscon";
+ 		reg = <0x1fb80000 0x1000>;
+diff --git a/target/linux/econet/dts/en751627_zyxel_ex33xx-t0.dtsi b/target/linux/econet/dts/en751627_zyxel_ex33xx-t0.dtsi
+index d088f60d05574517fdd4c27d4d80b56e099bc350..e8c6bd2e40020ff07db237607aac6c1af32c6d75 100644
+--- a/target/linux/econet/dts/en751627_zyxel_ex33xx-t0.dtsi
++++ b/target/linux/econet/dts/en751627_zyxel_ex33xx-t0.dtsi
+@@ -1,8 +1,18 @@
+ // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+ 
+ #include "en751627.dtsi"
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/leds/common.h>
+ 
+ / {
++	aliases {
++		led-boot = &led_power_green;
++		led-failsafe = &led_power_red;
++		led-running = &led_power_green;
++		led-upgrade = &led_power_red;
++	};
++
+ 	memory@0 {
+ 		device_type = "memory";
+ 		reg = <0x00000000 0x10000000>;
+@@ -11,27 +21,128 @@
+ 	chosen {
+ 		stdout-path = "/serial@1fbf0000:115200";
+ 	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		led_power_green: led-0 {
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_POWER;
++			gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
++			default-state = "on";
++		};
++
++		led_power_red: led-1 {
++			color = <LED_COLOR_ID_RED>;
++			function = LED_FUNCTION_POWER;
++			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led_internet_green: led-2 {
++			color = <LED_COLOR_ID_GREEN>;
++			function = "internet";
++			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led_internet_red: led-3 {
++			color = <LED_COLOR_ID_RED>;
++			function = "internet";
++			gpios = <&gpio0 3 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led_wlan24: led-4 {
++			color = <LED_COLOR_ID_GREEN>;
++			function = "wlan2g";
++			gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
++			linux,default-trigger = "phy0tpt";
++			default-state = "off";
++		};
++
++		led_wlan5: led-5 {
++			color = <LED_COLOR_ID_GREEN>;
++			function = "wlan5g";
++			gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
++			linux,default-trigger = "phy1tpt";
++			default-state = "off";
++		};
++
++		led_wps: led-6 {
++			color = <LED_COLOR_ID_AMBER>;
++			function = LED_FUNCTION_WPS;
++			gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led_lan_agg: led-7 {
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_LAN;
++			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led_wan_eth: led-8 {
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_WAN;
++			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++	};
++
++	keys {
++		compatible = "gpio-keys-polled";
++		poll-interval = <100>;
++
++		key-reset {
++			label = "reset";
++			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_RESTART>;
++		};
++
++		key-wps {
++			label = "wps";
++			gpios = <&gpio0 16 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_WPS_BUTTON>;
++		};
++
++		key-wifi {
++			label = "wifi";
++			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_RFKILL>;
++		};
++	};
+ };
+ 
+ &nand {
+ 	status = "okay";
+ 	econet,bmt;
++	econet,bbt-table-size = <250>;
++	/* zloader v1.4.4 reports "bmt pool size: 81" */
++	econet,assert-reserve-size = <81>;
+ 
+ 	partitions {
+ 		compatible = "fixed-partitions";
+ 		#address-cells = <1>;
+ 		#size-cells = <1>;
+ 
+-		partition@0all {
+-			label = "all_of_flash";
+-			reg = <0x0 0x8000000>;
+-			read-only;
+-		};
+-
+ 		partition@0 {
+ 			label = "bootloader";
+ 			reg = <0x0 0x40000>;
+ 			read-only;
++
++			nvmem-layout {
++				compatible = "fixed-layout";
++				#address-cells = <1>;
++				#size-cells = <1>;
++
++				macaddr_bootloader_ff48: macaddr@ff48 {
++					compatible = "mac-base";
++					reg = <0xff48 0x6>;
++					#nvmem-cell-cells = <1>;
++				};
++			};
+ 		};
+ 
+ 		partition@40000 {
+@@ -41,23 +152,20 @@
+ 		};
+ 
+ 		partition@80000 {
+-			label = "tclinux";
+-			reg = <0x80000 0x2800000>;
+-			read-only;
++			label = "tclinux_kernel";
++			reg = <0x80000 0x400000>;
+ 			econet,enable-remap;
+ 		};
+ 
+-		/* Nested inside of tclinux */
+ 		partition@480000 {
+-			label = "rootfs";
++			label = "ubi";
+ 			reg = <0x480000 0x2400000>;
+-			linux,rootfs;
+-			read-only;
+ 		};
+ 
+ 		partition@2880000 {
+ 			label = "tclinux_alt";
+ 			reg = <0x2880000 0x2620000>;
++			read-only;
+ 		};
+ 
+ 		partition@4ea0000 {
+@@ -83,6 +191,18 @@
+ 		factory: partition@74a0000 {
+ 			label = "factory";
+ 			reg = <0x74a0000 0x80000>;
++			read-only;
++
++			nvmem-layout {
++				compatible = "fixed-layout";
++				#address-cells = <1>;
++				#size-cells = <1>;
++
++				eeprom_factory_0: eeprom@0 {
++					reg = <0x0 0x1000>;
++				};
++
++			};
+ 		};
+ 
+ 		partition@7520000 {
+@@ -101,8 +221,23 @@
+ 	wifi@0,0 {
+ 		compatible = "mediatek,mt76";
+ 		reg = <0x0000 0 0 0 0>;
+-		mediatek,mtd-eeprom = <&factory 0x0000>;
++		nvmem-cells = <&eeprom_factory_0>;
++		nvmem-cell-names = "eeprom";
+ 		big-endian;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		band@0 {
++			reg = <0>;
++			nvmem-cells = <&macaddr_bootloader_ff48 1>;
++			nvmem-cell-names = "mac-address";
++		};
++
++		band@1 {
++			reg = <1>;
++			nvmem-cells = <&macaddr_bootloader_ff48 2>;
++			nvmem-cell-names = "mac-address";
++		};
+ 	};
+ };
+ 
+@@ -111,3 +246,76 @@
+ 
+ 	/* Slot 1 is a second link to the same wifi chip */
+ };
++
++&ethernet {
++	status = "okay";
++};
++
++&gmac0 {
++	nvmem-cells = <&macaddr_bootloader_ff48 0>;
++	nvmem-cell-names = "mac-address";
++	status = "okay";
++};
++
++&switch {
++	status = "okay";
++};
++
++&gsw_port3 {
++	status = "okay";
++	label = "lan1";
++};
++
++&gsw_port2 {
++	status = "okay";
++	label = "lan2";
++};
++
++&gsw_port1 {
++	status = "okay";
++	label = "lan3";
++};
++
++&gsw_port0 {
++	status = "okay";
++	label = "lan4";
++};
++
++&gsw_port4 {
++	status = "okay";
++	label = "wan";
++};
++
++&gsw_phy3_led0 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_LAN;
++	function-enumerator = <1>;
++	status = "okay";
++};
++
++&gsw_phy2_led0 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_LAN;
++	function-enumerator = <2>;
++	status = "okay";
++};
++
++&gsw_phy1_led0 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_LAN;
++	function-enumerator = <3>;
++	status = "okay";
++};
++
++&gsw_phy0_led0 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_LAN;
++	function-enumerator = <4>;
++	status = "okay";
++};
++
++&gsw_phy4_led0 {
++	color = <LED_COLOR_ID_GREEN>;
++	function = LED_FUNCTION_WAN;
++	status = "okay";
++};
+diff --git a/target/linux/econet/en751627/config-6.12 b/target/linux/econet/en751627/config-6.12
+index b2eb46a775fbfbd9352429056d3bce93f9b6fc66..1c57a40001447387917b467f69eaca55f1323e43 100644
+--- a/target/linux/econet/en751627/config-6.12
++++ b/target/linux/econet/en751627/config-6.12
+@@ -55,8 +55,10 @@ CONFIG_EARLY_PRINTK_8250=y
+ CONFIG_ECONET=y
+ CONFIG_ECONET_EN751221_TIMER=y
+ CONFIG_EXCLUSIVE_SYSTEM_RAM=y
++CONFIG_FIXED_PHY=y
+ CONFIG_FS_IOMAP=y
+ CONFIG_FUNCTION_ALIGNMENT=0
++CONFIG_FWNODE_MDIO=y
+ CONFIG_FW_LOADER_PAGED_BUF=y
+ CONFIG_FW_LOADER_SYSFS=y
+ CONFIG_GENERIC_ALLOCATOR=y
+@@ -85,6 +87,7 @@ CONFIG_GPIOLIB_IRQCHIP=y
+ CONFIG_GPIO_CDEV=y
+ CONFIG_GPIO_EN7523=y
+ CONFIG_GPIO_GENERIC=y
++CONFIG_GRO_CELLS=y
+ CONFIG_HARDWARE_WATCHPOINTS=y
+ CONFIG_HAS_DMA=y
+ CONFIG_HAS_IOMEM=y
+@@ -104,6 +107,9 @@ CONFIG_LIBFDT=y
+ CONFIG_LOCK_DEBUGGING_SUPPORT=y
+ CONFIG_LZO_COMPRESS=y
+ CONFIG_LZO_DECOMPRESS=y
++CONFIG_MDIO_BUS=y
++CONFIG_MDIO_DEVICE=y
++CONFIG_MDIO_DEVRES=y
+ CONFIG_MFD_SYSCON=y
+ CONFIG_MIGRATION=y
+ CONFIG_MIPS=y
+@@ -138,9 +144,16 @@ CONFIG_MTD_UBI_BLOCK=y
+ CONFIG_MTD_UBI_WL_THRESHOLD=4096
+ CONFIG_NEED_DMA_MAP_STATE=y
+ CONFIG_NEED_SRCU_NMI_SAFE=y
++CONFIG_NET_DEVLINK=y
++CONFIG_NET_DSA=y
++CONFIG_NET_DSA_MT7530=y
++# CONFIG_NET_DSA_MT7530_MDIO is not set
++CONFIG_NET_DSA_MT7530_MMIO=y
++CONFIG_NET_DSA_TAG_MTK=y
+ CONFIG_NET_EGRESS=y
+ CONFIG_NET_FLOW_LIMIT=y
+ CONFIG_NET_INGRESS=y
++CONFIG_NET_SELFTESTS=y
+ CONFIG_NET_XGRESS=y
+ CONFIG_NLS=y
+ CONFIG_NR_CPUS=4
+@@ -154,6 +167,7 @@ CONFIG_OF_FLATTREE=y
+ CONFIG_OF_GPIO=y
+ CONFIG_OF_IRQ=y
+ CONFIG_OF_KOBJ=y
++CONFIG_OF_MDIO=y
+ CONFIG_PADATA=y
+ CONFIG_PAGE_POOL=y
+ CONFIG_PAGE_SIZE_LESS_THAN_256KB=y
+@@ -167,7 +181,11 @@ CONFIG_PCI_MSI=y
+ CONFIG_PCI_MSI_ARCH_FALLBACKS=y
+ CONFIG_PERF_USE_VMALLOC=y
+ CONFIG_PGTABLE_LEVELS=2
++CONFIG_PHYLIB=y
++CONFIG_PHYLIB_LEDS=y
++CONFIG_PHYLINK=y
+ CONFIG_PHY_EN7528_PCIE=y
++# CONFIG_PHY_EN7528_USB is not set
+ CONFIG_PTP_1588_CLOCK_OPTIONAL=y
+ CONFIG_QUEUED_RWLOCKS=y
+ CONFIG_QUEUED_SPINLOCKS=y
+@@ -195,6 +213,7 @@ CONFIG_SPI_AIROHA_SNFI=y
+ CONFIG_SPI_MASTER=y
+ CONFIG_SPI_MEM=y
+ CONFIG_SPLIT_PTE_PTLOCKS=y
++CONFIG_SWPHY=y
+ CONFIG_SYNC_R4K=y
+ CONFIG_SYSCTL_EXCEPTION_TRACE=y
+ CONFIG_SYS_HAS_CPU_MIPS32_R1=y
+@@ -237,4 +256,3 @@ CONFIG_ZLIB_INFLATE=y
+ CONFIG_ZSTD_COMMON=y
+ CONFIG_ZSTD_COMPRESS=y
+ CONFIG_ZSTD_DECOMPRESS=y
+-# CONFIG_PHY_EN7528_USB is not set
+diff --git a/target/linux/econet/files/drivers/mtd/nand/en75_bmt.c b/target/linux/econet/files/drivers/mtd/nand/en75_bmt.c
+index 583657351aba3ce7ce2b3eb0728630cda013554e..5eb8a98ee5b3bc7e8e7d0e14a135a50c7c392707 100644
+--- a/target/linux/econet/files/drivers/mtd/nand/en75_bmt.c
++++ b/target/linux/econet/files/drivers/mtd/nand/en75_bmt.c
+@@ -327,6 +327,19 @@ static int reserve_block_count(const struct en75_bmt_m *ctx)
+ 	return ctx->mtk->total_blks - ctx->reserve_area_begin;
+ }
+ 
++static bool is_block_in_bmt_or_bbt(const struct en75_bmt_m *ctx, u16 block)
++{
++	for (int i = 0; i < ctx->bmt.header.size; i++) {
++		if (ctx->bmt.table[i].from == block || ctx->bmt.table[i].to == block)
++			return true;
++	}
++	for (int i = 0; i < ctx->bbt.header.size; i++) {
++		if (ctx->bbt.table[i] == block)
++			return true;
++	}
++	return false;
++}
++
+ /* return a block_info or error pointer */
+ static struct block_info *find_available_block(const struct en75_bmt_m *ctx, bool start_from_end)
+ {
+@@ -343,7 +356,8 @@ static struct block_info *find_available_block(const struct en75_bmt_m *ctx, boo
+ 		d = -1;
+ 	}
+ 	for (; i < limit && i >= 0; i += d) {
+-		if (ctx->rblocks[i].status == BS_AVAILABLE)
++		if (ctx->rblocks[i].status == BS_AVAILABLE &&
++		    !is_block_in_bmt_or_bbt(ctx, ctx->rblocks[i].index.index))
+ 			return &ctx->rblocks[i];
+ 	}
+ 	return ERR_PTR(-ENOSPC);
+@@ -590,6 +604,7 @@ static int w_sync_tables(struct en75_bmt_m *ctx)
+ 			log_pfx, new_bmt_block->index.index);
+ 		mark_for_erasure(ctx, BS_BMT);
+ 		new_bmt_block->status = BS_BMT;
++		w_erase_pending(ctx);
+ 
+ 		ctx->bmt_dirty -= dirty;
+ 		WARN_ON(ctx->bmt_dirty);
+@@ -1257,7 +1272,7 @@ static int w_init(struct en75_bmt_m *ctx, struct device_node *np)
+ 			const __be32 *reg;
+ 			int ret;
+ 
+-			if (!of_property_read_bool(np, name_enable_remap))
++			if (!of_property_read_bool(part_np, name_enable_remap))
+ 				continue;
+ 
+ 			reg = of_get_property(part_np, "reg", NULL);
+@@ -1332,6 +1347,25 @@ static int w_init(struct en75_bmt_m *ctx, struct device_node *np)
+ 			return ret;
+ 	}
+ 
++	{
++		int rblocks = reserve_block_count(ctx);
++
++		for (int i = 0; i < ctx->bmt.header.size; i++) {
++			for (int j = 0; j < rblocks; j++) {
++				if (ctx->rblocks[j].index.index == ctx->bmt.table[i].to)
++					ctx->rblocks[j].status = BS_MAPPED;
++				if (ctx->rblocks[j].index.index == ctx->bmt.table[i].from)
++					ctx->rblocks[j].status = BS_BAD;
++			}
++		}
++		for (int i = 0; i < ctx->bbt.header.size; i++) {
++			for (int j = 0; j < rblocks; j++) {
++				if (ctx->rblocks[j].index.index == ctx->bbt.table[i])
++					ctx->rblocks[j].status = BS_BAD;
++			}
++		}
++	}
++
+ 	pr_info("%s: blocks: total: %d, user: %d, factory_bad: %d, worn: %d reserve: %d\n",
+ 		log_pfx,
+ 		ctx->mtk->total_blks,
+diff --git a/target/linux/econet/image/Makefile b/target/linux/econet/image/Makefile
+index a496a0891eeec2d55ab8c17b842c57f2091d58ff..f2933fb89e10335430f44ddcf09a39c0786a6c1e 100644
+--- a/target/linux/econet/image/Makefile
++++ b/target/linux/econet/image/Makefile
+@@ -1,6 +1,8 @@
+ include $(TOPDIR)/rules.mk
+ include $(INCLUDE_DIR)/image.mk
+ 
++DEVICE_VARS += TRX_MODEL TRX_LOADADDR
++
+ define Target/Description
+ 	Build firmware images for EcoNet MIPS based boards.
+ endef
+@@ -9,7 +11,22 @@ endef
+ define Build/tclinux-trx
+   ./tclinux-trx.sh --kernel $@ --rootfs $(IMAGE_ROOTFS) \
+     --version $(VERSION_DIST)-$(REVISION) --endian $(TRX_ENDIAN) \
+-    $(if $(TRX_MODEL),--model $(TRX_MODEL)) > $@.new
++    $(if $(TRX_MODEL),--model $(TRX_MODEL)) \
++    $(if $(TRX_LOADADDR),--loadaddr $(TRX_LOADADDR)) > $@.new
++	mv $@.new $@
++endef
++
++# Build TRX without rootfs, for use with UBI root
++define Build/kernel-trx
++  ./tclinux-trx.sh --kernel $@ \
++    --version $(VERSION_DIST)-$(REVISION) --endian $(TRX_ENDIAN) \
++    $(if $(TRX_MODEL),--model $(TRX_MODEL)) \
++    $(if $(TRX_LOADADDR),--loadaddr $(TRX_LOADADDR)) > $@.new
++	mv $@.new $@
++endef
++
++define Build/tclinux-trx-fixup
++  ./tclinux-trx.sh --fixup $@ > $@.new
+ 	mv $@.new $@
+ endef
+ 
+@@ -23,7 +40,7 @@ define Build/tclinux-free-bootbase-jump
+ 		$(call ERROR_MESSAGE,WARNING: KERNEL_LOADADDR changed); \
+ 		rm -f $@; \
+ 	}
+-	printf '\010\000\200\000' > $@.new
++	printf '$(if $(CONFIG_BIG_ENDIAN),\010\000\200\000,\000\200\000\010)' > $@.new
+ 	dd if=/dev/zero bs=122876 count=1 >> $@.new
+ 	cat $@ >> $@.new
+ 	mv $@.new $@
+@@ -42,6 +59,21 @@ define Device/Default
+   KERNEL_LOADADDR := 0x80020000
+   KERNEL := kernel-bin | append-dtb
+   UBINIZE_OPTS := -E 5
++  TRX_MODEL :=
++  TRX_LOADADDR :=
++endef
++
++# Kernel in a raw TRX partition, root squashfs in UBI. FACTORY_SIZE must be the
++# size of the partition the .trx is written into; that write is linear, so an
++# oversized image overruns it into the next partition.
++define Device/tclinux-ubi
++  KERNEL_SIZE := 4096k
++  KERNEL := kernel-bin | append-dtb | lzma | kernel-trx
++  KERNEL_INITRAMFS := kernel-bin | append-dtb
++  IMAGES := tclinux.trx sysupgrade.bin
++  IMAGE/tclinux.trx := append-kernel | pad-to $$$$(KERNEL_SIZE) | append-ubi | \
++    check-size $$$$(FACTORY_SIZE)
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+ endef
+ 
+ include $(SUBTARGET).mk
+diff --git a/target/linux/econet/image/en751627.mk b/target/linux/econet/image/en751627.mk
+index eec924acfbd36f890e6a056d9d96fbf3ef78ac43..1e78965acbfd5c795f1bc83102928e6580270cba 100644
+--- a/target/linux/econet/image/en751627.mk
++++ b/target/linux/econet/image/en751627.mk
+@@ -1,9 +1,16 @@
+ TRX_ENDIAN := be
+ 
++define Device/zyxel-ubi
++  $(call Device/tclinux-ubi)
++  FACTORY_SIZE := 40960k
++  NAND_SIZE := 128m
++  IMAGE/tclinux.trx := append-kernel | pad-to $$$$(KERNEL_SIZE) | append-ubi | \
++    tclinux-trx-fixup | check-size $$$$(FACTORY_SIZE)
++endef
++
+ define Device/zyxel_ex33xx-t0
++  $(call Device/zyxel-ubi)
+   DEVICE_VENDOR := Zyxel
+-  IMAGES := tclinux.trx
+-  IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx
+   DEVICE_PACKAGES := kmod-usb3 kmod-mt7915e kmod-mt7915-firmware
+ endef
+ 
+@@ -17,6 +24,8 @@ TARGET_DEVICES += zyxel_ex3300-t0
+ define Device/zyxel_ex3301-t0
+   $(call Device/zyxel_ex33xx-t0)
+   DEVICE_MODEL := EX3301-T0
++  DEVICE_COMPAT_VERSION := 2.0
++  DEVICE_COMPAT_MESSAGE := NAND layout changed to UBI. Install tclinux.trx through the bootloader; raw-TRX builds cannot flash the new sysupgrade archive.
+   DEVICE_DTS := en751627_zyxel_ex3301-t0
+ endef
+ TARGET_DEVICES += zyxel_ex3301-t0
+diff --git a/target/linux/econet/image/tclinux-trx.sh b/target/linux/econet/image/tclinux-trx.sh
+index 3750e9112da4387faef86a39bceee522d61ce368..5ff481cbe3dabe8154f3e44bc5eab1af831ae8eb 100755
+--- a/target/linux/econet/image/tclinux-trx.sh
++++ b/target/linux/econet/image/tclinux-trx.sh
+@@ -3,8 +3,14 @@
+ 
+ set -e
+ 
+-# This is not necessary, but it makes finding the rootfs easier.
+-PAD_ROOTFS_OFFSET_TO=4194304
++# Maximum kernel size
++# NOTE: We ff-pad the kernel and specify the fully padded length as the kernel
++#       size in the TRX header. This works around a bug wherein the bootloader
++#       reads the kernel length from the kernel in slot A, when it is booting
++#       slot B. By including the padding in the length, the kernel length is
++#       always the same, and the LZMA decompressor stops when it's done anyway.
++#       See: https://econet-linux.pkt.wiki/en/bootloader#a-length-bug
++PAD_ROOTFS_OFFSET_TO=$((4 * 1024 * 1024))
+ 
+ # Constant
+ HDRLEN=256
+@@ -17,13 +23,17 @@ die() {
+ usage() {
+     cat >&2 <<EOF
+ SYNTAX: $0 --kernel <file> --rootfs <file> --version <string> [options]
++        $0 --fixup <file>
+ 
+ Options:
+   --kernel   Path to kernel lzma file (required)
+-  --rootfs   Path to rootfs squashfs file (required)
++  --rootfs   Path to rootfs squashfs file
+   --version  Version string, max 31 chars (required)
+   --endian   Endianness: 'be' for big endian, 'le' for little endian (default: be)
+   --model    Model/platform name, max 31 chars (default: empty)
++  --loadaddr Address the bootloader decompresses the kernel to
++             (default: 0x80020000)
++  --fixup    Refresh an existing TRX header after appending UBI
+ EOF
+     exit 1
+ }
+@@ -34,6 +44,8 @@ rootfs=""
+ version=""
+ endian="be"
+ model=""
++loadaddr="0x80020000"
++fixup=""
+ 
+ # Parse named arguments
+ while [ $# -gt 0 ]; do
+@@ -58,6 +70,14 @@ while [ $# -gt 0 ]; do
+             model="$2"
+             shift 2
+             ;;
++        --loadaddr)
++            loadaddr="$2"
++            shift 2
++            ;;
++        --fixup)
++            fixup="$2"
++            shift 2
++            ;;
+         -h|--help)
+             usage
+             ;;
+@@ -67,44 +87,49 @@ while [ $# -gt 0 ]; do
+     esac
+ done
+ 
+-# Validate required arguments
+-[ -n "$kernel" ] || die "Missing required argument: --kernel"
+-[ -n "$rootfs" ] || die "Missing required argument: --rootfs"
+-[ -n "$version" ] || die "Missing required argument: --version"
++which zytrx >/dev/null || die "zytrx not found in PATH $PATH"
+ 
+-# Validate endianness
+-case "$endian" in
+-    be|BE) endian="be" ;;
+-    le|LE) endian="le" ;;
+-    *) die "Invalid endianness: $endian (must be 'be' or 'le')" ;;
+-esac
++if [ -z "$fixup" ]; then
++    # Validate required arguments
++    [ -n "$kernel" ] || die "Missing required argument: --kernel"
++    [ -n "$version" ] || die "Missing required argument: --version"
+ 
+-which zytrx >/dev/null || die "zytrx not found in PATH $PATH"
+-[ -f "$kernel" ] || die "Kernel file not found: $kernel"
+-[ -f "$rootfs" ] || die "Rootfs file not found: $rootfs"
+-[ "$(echo "$version" | wc -c)" -lt 32 ] || die "Version string too long: $version"
+-[ -z "$model" ] || [ "$(printf '%s' "$model" | wc -c)" -lt 32 ] || die "Model string too long: $model"
++    # Validate endianness
++    case "$endian" in
++        be|BE) endian="be" ;;
++        le|LE) endian="le" ;;
++        *) die "Invalid endianness: $endian (must be 'be' or 'le')" ;;
++    esac
+ 
+-kernel_len=$(stat -c '%s' "$kernel")
+-header_plus_kernel_len=$(($HDRLEN + $kernel_len))
+-rootfs_len=$(stat -c '%s' "$rootfs")
++    [ -f "$kernel" ] || die "Kernel file not found: $kernel"
++    [ -z "$rootfs" ] || [ -f "$rootfs" ] || die "Rootfs file not found: $rootfs"
++    [ "$(echo "$version" | wc -c)" -lt 32 ] || die "Version string too long: $version"
++    [ -z "$model" ] || [ "$(printf '%s' "$model" | wc -c)" -lt 32 ] || \
++        die "Model string too long: $model"
++
++    kernel_len=$(stat -c '%s' "$kernel")
++    header_plus_kernel_len=$(($HDRLEN + $kernel_len))
++    rootfs_len=0
++    if [ -f "$rootfs" ]; then
++        rootfs_len=$(stat -c '%s' "$rootfs")
++    fi
+ 
+-if [ "$PAD_ROOTFS_OFFSET_TO" -gt "$header_plus_kernel_len" ]; then
+-    padding_len=$(($PAD_ROOTFS_OFFSET_TO - $header_plus_kernel_len))
+-else
+-    padding_len=0
+-fi
++    [ "$PAD_ROOTFS_OFFSET_TO" -gt "$header_plus_kernel_len" ] || die "kernel is too large"
+ 
+-echo "endian: $endian" >&2
+-echo "padding_len: $padding_len" >&2
++    padding_len=$(($PAD_ROOTFS_OFFSET_TO - $header_plus_kernel_len))
+ 
+-padded_rootfs_len=$(($padding_len + $rootfs_len))
++    echo "endian: $endian" >&2
++    echo "padding_len: $padding_len" >&2
+ 
+-echo "padded_rootfs_len: $padded_rootfs_len" >&2
++    padded_kernel_len=$(($padding_len + $kernel_len))
+ 
+-total_len=$(($header_plus_kernel_len + $padded_rootfs_len))
++    total_len=$(($PAD_ROOTFS_OFFSET_TO + $rootfs_len))
+ 
+-echo "total_len: $total_len" >&2
++    echo "total_len: $total_len" >&2
++else
++    [ -f "$fixup" ] || die "TRX file not found: $fixup"
++    [ -z "$kernel$rootfs$version$model" ] || die "--fixup cannot be combined with image creation"
++fi
+ 
+ padding() {
+     head -c $padding_len /dev/zero | tr '\0' '\377'
+@@ -133,9 +158,15 @@ hex32() {
+ trx_crc32() {
+     tmpfile=$(mktemp)
+     outtmpfile=$(mktemp)
+-    cat "$kernel" > "$tmpfile"
+-    padding >> "$tmpfile"
+-    cat "$rootfs" >> "$tmpfile"
++    if [ -n "$fixup" ]; then
++        dd if="$fixup" bs=$HDRLEN skip=1 2>/dev/null > "$tmpfile"
++    else
++        cat "$kernel" > "$tmpfile"
++        padding >> "$tmpfile"
++        if [ -f "$rootfs" ]; then
++            cat "$rootfs" >> "$tmpfile"
++        fi
++    fi
+     # We just need a CRC-32/JAMCRC of the concatnated files
+     # There's no readily available tool for this, but zytrx does create one when
+     # creating their TRX header, so we just use that.
+@@ -174,10 +205,10 @@ tclinux_trx_hdr() {
+     head -c 32 /dev/zero | to_hex
+ 
+     # kernel length
+-    hex32 "$kernel_len"
++    hex32 "$padded_kernel_len"
+ 
+     # rootfs length
+-    hex32 "$padded_rootfs_len"
++    hex32 "$rootfs_len"
+ 
+     # romfile length (0)
+     hex32 0
+@@ -190,14 +221,97 @@ tclinux_trx_hdr() {
+         head -c 32 /dev/zero | to_hex
+     fi
+ 
+-    # Load address (CONFIG_ZBOOT_LOAD_ADDRESS)
+-    hex32 0x80020000
++    # Address the bootloader decompresses to. Note that some bootloaders
++    # read this field from the image in slot A even when booting slot B,
++    # so both slots need the same value.
++    hex32 "$loadaddr"
+ 
+     # "reserved" 128 bytes of zeros
+     head -c 128 /dev/zero | to_hex
+ }
+ 
++if [ -n "$fixup" ]; then
++    python3 - "$fixup" "$PAD_ROOTFS_OFFSET_TO" <<'EOF'
++import struct
++import sys
++import zlib
++
++path = sys.argv[1]
++kernel_size = int(sys.argv[2])
++header_size = 256
++peb_size = 128 * 1024
++page_size = 2048
++
++def die(message):
++    sys.exit(message)
++
++def crc(data, initial=0xffffffff):
++    return zlib.crc32(data, initial ^ 0xffffffff) ^ 0xffffffff
++
++with open(path, 'rb') as source:
++    data = bytearray(source.read())
++
++if len(data) <= kernel_size or (len(data) - kernel_size) % peb_size:
++    die("Invalid TRX/UBI image length")
++
++if data[:4] == b'2RDH':
++    endian = '>'
++elif data[:4] == b'HDR2':
++    endian = '<'
++else:
++    die("Invalid TRX magic")
++
++if struct.unpack_from(endian + 'I', data, 4)[0] != header_size:
++    die("Invalid TRX header length")
++if struct.unpack_from(endian + 'I', data, 80)[0] != kernel_size - header_size:
++    die("Invalid padded TRX kernel length")
++if data[kernel_size:kernel_size + 4] != b'UBI#':
++    die("Missing appended UBI")
++if data[-peb_size:-peb_size + 8] != b'UBI#\x01EOF':
++    die("Missing UBI EOF padding eraseblock")
++
++# zloader checks the complete TFTP payload in ATUR, but uses the header's
++# total length at boot. Limit the latter to the immutable kernel partition.
++# Adjust four padding bytes in the disposable UBI EOF eraseblock so both
++# ranges have the same JAMCRC without touching filesystem data.
++kernel_crc = crc(data[header_size:kernel_size])
++struct.pack_into(endian + 'II', data, 8, kernel_size, kernel_crc)
++struct.pack_into(endian + 'I', data, 84, 0)
++
++if crc(data[header_size:]) != kernel_crc:
++    if data[-page_size:] != b'\xff' * page_size:
++        die("Missing erased UBI padding for CRC adjustment")
++    prefix_crc = crc(data[header_size:-4])
++    target = kernel_crc ^ crc(bytes(4), prefix_crc)
++    columns = [crc((1 << bit).to_bytes(4, 'little'), 0)
++               for bit in range(32)]
++    rows = [(sum(((column >> bit) & 1) << index
++                 for index, column in enumerate(columns)),
++             (target >> bit) & 1) for bit in range(32)]
++
++    for bit in range(32):
++        pivot = next(index for index in range(bit, 32)
++                     if rows[index][0] & (1 << bit))
++        rows[bit], rows[pivot] = rows[pivot], rows[bit]
++        for index in range(32):
++            if index != bit and rows[index][0] & (1 << bit):
++                rows[index] = (rows[index][0] ^ rows[bit][0],
++                               rows[index][1] ^ rows[bit][1])
++
++    correction = sum(value << bit for bit, (_, value) in enumerate(rows))
++    data[-4:] = correction.to_bytes(4, 'little')
++
++if crc(data[header_size:]) != kernel_crc:
++    die("Factory TRX CRC adjustment failed")
++sys.stdout.buffer.write(data)
++
++EOF
++    exit 0
++fi
++
+ tclinux_trx_hdr | from_hex
+ cat "$kernel"
+ padding
+-cat "$rootfs"
++if [ -f "$rootfs" ]; then
++    cat "$rootfs"
++fi

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 11:48:45 +0100
+Subject: [PATCH] econet-eth: align the IP header of received frames
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The hardware wrote received frames to the start of the buffer, which left
+the IP header misaligned by two bytes. MIPS traps and emulates unaligned
+accesses, and GRO needs several of them per packet.
+
+Configure the hardware to write frames at an offset of NET_IP_ALIGN, as
+mtk_eth_soc does.
+
+This increases bridged LAN to 5 GHz WiFi throughput on EX3300-T0 from
+315 Mbit/s to 697 Mbit/s.
+
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ package/kernel/econet-eth/Makefile            |  2 +-
+ ...5-align-ip-header-of-received-frames.patch | 43 +++++++++++++++++++
+ 2 files changed, 44 insertions(+), 1 deletion(-)
+ create mode 100644 package/kernel/econet-eth/patches/005-align-ip-header-of-received-frames.patch
+
+diff --git a/package/kernel/econet-eth/Makefile b/package/kernel/econet-eth/Makefile
+index ef00a0df6e13c6d3af5cd75532b90dbddcb38f09..ce2275eed093f23d3bbacdb38568b70b18d6e8ef 100644
+--- a/package/kernel/econet-eth/Makefile
++++ b/package/kernel/econet-eth/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=econet-eth
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL:=https://github.com/cjdelisle/econet_eth.git
+diff --git a/package/kernel/econet-eth/patches/005-align-ip-header-of-received-frames.patch b/package/kernel/econet-eth/patches/005-align-ip-header-of-received-frames.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a65550b1410e958452a8e417c5b81aadad3b303
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/005-align-ip-header-of-received-frames.patch
+@@ -0,0 +1,43 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Dávid Benko <davidbenko@davidbenko.dev>
++Date: Wed, 23 Dec 2026 11:48:45 +0100
++Subject: [PATCH] econet-eth: align the IP header of received frames
++
++Received frames were written to the start of the buffer, which left the
++IP header misaligned by two bytes. MIPS traps and emulates unaligned
++accesses, and GRO needs several of them per packet.
++
++Configure the QDMA to write frames at an offset of NET_IP_ALIGN, as
++mtk_eth_soc does.
++
++Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
++---
++--- a/econet_qdma.c	2026-12-23 11:38:57.587220234 +0100
+++++ b/econet_qdma.c	2026-12-23 11:38:57.598487611 +0100
++@@ -186,7 +186,7 @@
++ 	WRITE_ONCE(q->desc[cpu_i].pkt_addr, 0);
++ 
++ 	len = get_desc_info_pkt_len(&desc.info);
++-	if (!len || len > SKB_WITH_OVERHEAD(q->buf_size))
+++	if (!len || len + NET_IP_ALIGN > SKB_WITH_OVERHEAD(q->buf_size))
++ 		goto return_page;
++ 
++ 	if (WARN_ON_ONCE(is_desc_info_nls(&desc.info)))
++@@ -196,6 +196,7 @@
++ 	if (!skb)
++ 		goto return_page;
++ 
+++	skb_reserve(skb, NET_IP_ALIGN);
++ 	__skb_put(skb, len);
++ 	skb_mark_for_recycle(skb);
++ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
++@@ -1085,6 +1086,9 @@
++ 	}
++ 
++ 	qcfg = (struct qregs_qcfg) { 0 };
+++	/* The hardware can only offset by 0 or 2 bytes */
+++	BUILD_BUG_ON(NET_IP_ALIGN != 0 && NET_IP_ALIGN != 2);
+++	set_qregs_qcfg_rx_2b_offset(&qcfg, NET_IP_ALIGN == 2);
++ 	set_qregs_qcfg_msg_word_swap(&qcfg, true);
++ 	set_qregs_qcfg_dscp_byte_swap(&qcfg, qdma->soc->dscp_byte_swap);
++ 	set_qregs_qcfg_payload_byte_sw(&qcfg, true);

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 11:48:45 +0100
+Subject: [PATCH] econet-eth: register a single RX queue
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The driver registered 256 RX queues, although all packets of a port
+arrive on one RX ring. Packet steering then spread its configuration over
+queues that are never used.
+
+Register only one RX queue.
+
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ package/kernel/econet-eth/Makefile            |  2 +-
+ .../patches/004-register-one-rx-queue.patch   | 24 +++++++++++++++++++
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+ create mode 100644 package/kernel/econet-eth/patches/004-register-one-rx-queue.patch
+
+diff --git a/package/kernel/econet-eth/Makefile b/package/kernel/econet-eth/Makefile
+index ce2275eed093f23d3bbacdb38568b70b18d6e8ef..f7c11f9f2a802d44c6359d62d4fc6a0816a91345 100644
+--- a/package/kernel/econet-eth/Makefile
++++ b/package/kernel/econet-eth/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=econet-eth
+-PKG_RELEASE:=2
++PKG_RELEASE:=3
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL:=https://github.com/cjdelisle/econet_eth.git
+diff --git a/package/kernel/econet-eth/patches/004-register-one-rx-queue.patch b/package/kernel/econet-eth/patches/004-register-one-rx-queue.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..9198754128e2086d01990019b97e025131a19b4b
+--- /dev/null
++++ b/package/kernel/econet-eth/patches/004-register-one-rx-queue.patch
+@@ -0,0 +1,24 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Dávid Benko <davidbenko@davidbenko.dev>
++Date: Wed, 23 Dec 2026 11:48:45 +0100
++Subject: [PATCH] econet-eth: register a single RX queue
++
++All packets of a port arrive on one RX ring, but the driver registered as
++many RX queues as TX queues (256). User space then configured RPS for
++queues that are never used.
++
++Register only one RX queue.
++
++Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
++---
++--- a/econet_port.c	2026-12-23 10:58:55.074684423 +0100
+++++ b/econet_port.c	2026-12-23 10:58:55.092136011 +0100
++@@ -428,7 +428,7 @@
++ 
++ 	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(*port),
++ 				       EN75_NUM_SOFT_QUEUES,
++-				       EN75_NUM_SOFT_QUEUES);
+++				       1);
++ 	if (!ndev) {
++ 		dev_err(eth->dev, "alloc_etherdev failed\n");
++ 		return ERR_PTR(-ENOMEM);

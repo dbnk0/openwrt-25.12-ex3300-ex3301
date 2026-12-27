@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?D=C3=A1vid=20Benko?= <davidbenko@davidbenko.dev>
+Date: Wed, 23 Dec 2026 15:01:00 +0100
+Subject: [PATCH] netifd: apply packet steering to new WiFi interfaces
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The packet_steering service runs at boot and on interface events. A WiFi
+interface that joins an existing bridge appears later and triggers
+neither, so RPS stays disabled for it until the service is reloaded for
+another reason.
+
+Reload the service from a hotplug script when a WiFi interface is added.
+
+This increases 5 GHz WiFi to LAN throughput on EX3300-T0 from 468 Mbit/s
+to 637 Mbit/s.
+
+Signed-off-by: Dávid Benko <davidbenko@davidbenko.dev>
+---
+ package/network/config/netifd/Makefile                     | 2 +-
+ .../netifd/files/etc/hotplug.d/net/20-packet-steering      | 7 +++++++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+ create mode 100755 package/network/config/netifd/files/etc/hotplug.d/net/20-packet-steering
+
+diff --git a/package/network/config/netifd/Makefile b/package/network/config/netifd/Makefile
+index 4636e11dbed0c7de662ebf57855d42cf7ccea8e5..adba1914632fddd882f5596103981a4773c23da3 100644
+--- a/package/network/config/netifd/Makefile
++++ b/package/network/config/netifd/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=netifd
+-PKG_RELEASE:=3
++PKG_RELEASE:=4
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=$(PROJECT_GIT)/project/netifd.git
+diff --git a/package/network/config/netifd/files/etc/hotplug.d/net/20-packet-steering b/package/network/config/netifd/files/etc/hotplug.d/net/20-packet-steering
+new file mode 100755
+index 0000000000000000000000000000000000000000..07a0a3ab8b634998e2c2919d9e6e7a32307a2e33
+--- /dev/null
++++ b/package/network/config/netifd/files/etc/hotplug.d/net/20-packet-steering
+@@ -0,0 +1,7 @@
++#!/bin/sh
++
++# A Wi-Fi netdev is created after its bridge is up, so no interface event
++# makes the packet_steering service look at it.
++[ "$ACTION" = add ] && [ "$DEVTYPE" = wlan ] && \
++	/etc/init.d/packet_steering enabled && \
++	/etc/init.d/packet_steering reload
