@@ -24,9 +24,19 @@ Not supported:
 - Phone ports of the EX3301-T0
 - Hardware flow offloading
 
+## Download
+
+Prebuilt images are in the [latest release](https://github.com/dbnk0/openwrt-25.12-ex3300-ex3301/releases/latest). It also contains an Image Builder, which creates images with your own selection of packages without compiling OpenWrt.
+
+| Image | Use |
+|---|---|
+| `*-squashfs-tclinux.trx` | First installation through the bootloader |
+| `*-squashfs-sysupgrade.bin` | Upgrade from OpenWrt |
+| `*-initramfs-kernel.bin` | Boots from RAM for testing and backups, without installing OpenWrt |
+
 ## Build
 
-Install the [build requirements](https://openwrt.org/docs/guide-developer/toolchain/install-buildsystem) of OpenWrt, then run:
+To build the images yourself, install the [build requirements](https://openwrt.org/docs/guide-developer/toolchain/install-buildsystem) of OpenWrt, then run:
 
     ./build.sh
 
@@ -36,16 +46,10 @@ The build needs about 12 GB of disk space. To select packages first:
     make -C openwrt menuconfig
     ./build.sh
 
-- The images do not contain the LuCI web interface. Select the package `luci` to add it.
+- Unlike the prebuilt images, your own images do not contain the LuCI web interface (by default). Select the package `luci` to add it.
 - Select all kernel modules (`kmod-*`) that you need. OpenWrt does not publish them for this target, so they cannot be installed later.
 
-The images are in `openwrt/bin/targets/econet/en751627`:
-
-| Image | Use |
-|---|---|
-| `*-squashfs-tclinux.trx` | First installation through the bootloader |
-| `*-squashfs-sysupgrade.bin` | Upgrade from OpenWrt |
-| `*-initramfs-kernel.bin` | Boots from RAM for testing and backups, without installing OpenWrt |
+The images are in `openwrt/bin/targets/econet/en751627`.
 
 ## Install
 
